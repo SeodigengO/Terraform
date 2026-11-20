@@ -1,0 +1,24 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+.terraform.lock.hcl
+
+# Go
+*.exe
+*.test
+
+# Lambda build artifacts
+bootstrap
+*.ziptfplan
+*.tfplan
+*.zip
+**/tfplan
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+**/tfplan
+*.zip
+bootstrap

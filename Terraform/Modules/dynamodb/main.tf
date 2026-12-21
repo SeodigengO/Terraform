@@ -5,7 +5,7 @@ resource "aws_dynamodb_table" "books" {
 
   attribute {
     name = var.partition_key
-    type = "N"
+    type = "S"
   }
 
   tags = {

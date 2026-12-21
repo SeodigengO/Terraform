@@ -4,15 +4,18 @@ import (
 	"books-api/utils"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
-	"strconv"
+	"sort"
+	"time"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/google/uuid"
 )
 
 // Client defines the DynamoDB operations our application needs.
@@ -92,37 +95,65 @@ func (h *Handler) getBooks(
 	ctx context.Context,
 ) (events.APIGatewayV2HTTPResponse, error) {
 
-	result, err := h.dynamoDB.Scan(
-		ctx,
-		&dynamodb.ScanInput{
-			TableName: &h.tableName,
-		},
-	)
-
-	if err != nil {
-		return jsonResponse(
-			500,
-			map[string]string{
-				"message": "Failed to retrieve books",
-			},
-		)
-	}
-
 	var books []utils.Book
+	var lastKey map[string]types.AttributeValue
 
-	err = attributevalue.UnmarshalListOfMaps(
-		result.Items,
-		&books,
-	)
-
-	if err != nil {
-		return jsonResponse(
-			500,
-			map[string]string{
-				"message": "Failed to process books",
+	// Scan all pages so books aren't omitted after DynamoDB's
+	// 1 MB response limit.
+	for {
+		result, err := h.dynamoDB.Scan(
+			ctx,
+			&dynamodb.ScanInput{
+				TableName:         &h.tableName,
+				ExclusiveStartKey: lastKey,
 			},
 		)
+
+		if err != nil {
+			log.Printf("DynamoDB Scan failed: %v", err)
+
+			return jsonResponse(
+				500,
+				map[string]string{
+					"message": "Failed to retrieve books",
+				},
+			)
+		}
+
+		var pageBooks []utils.Book
+
+		err = attributevalue.UnmarshalListOfMaps(
+			result.Items,
+			&pageBooks,
+		)
+
+		if err != nil {
+			return jsonResponse(
+				500,
+				map[string]string{
+					"message": "Failed to process books",
+				},
+			)
+		}
+
+		books = append(books, pageBooks...)
+
+		lastKey = result.LastEvaluatedKey
+
+		if len(lastKey) == 0 {
+			break
+		}
 	}
+
+	// Sort books by creation time, oldest first.
+	// If timestamps are identical, sort by ID for consistency.
+	sort.Slice(books, func(i, j int) bool {
+		if books[i].CreatedAt == books[j].CreatedAt {
+			return books[i].ID < books[j].ID
+		}
+
+		return books[i].CreatedAt < books[j].CreatedAt
+	})
 
 	// Return [] instead of null when DynamoDB is empty.
 	if books == nil {
@@ -139,12 +170,15 @@ func (h *Handler) createBook(
 	request events.APIGatewayV2HTTPRequest,
 ) (events.APIGatewayV2HTTPResponse, error) {
 
-	var book utils.Book
+	// Clients only provide title and author.
+	var input struct {
+		Title  string `json:"title"`
+		Author string `json:"author"`
+	}
 
-	// Convert JSON request body into a Go Book.
 	err := json.Unmarshal(
 		[]byte(request.Body),
-		&book,
+		&input,
 	)
 
 	if err != nil {
@@ -156,17 +190,22 @@ func (h *Handler) createBook(
 		)
 	}
 
-	// Basic validation.
-	if book.ID == 0 ||
-		book.Title == "" ||
-		book.Author == "" {
-
+	// Validate required fields.
+	if input.Title == "" || input.Author == "" {
 		return jsonResponse(
 			400,
 			map[string]string{
-				"message": "id, title and author are required",
+				"message": "title and author are required",
 			},
 		)
+	}
+
+	// Generate a UUID and creation timestamp automatically.
+	book := utils.Book{
+		ID:        uuid.NewString(),
+		Title:     input.Title,
+		Author:    input.Author,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 
 	// Convert Book into DynamoDB attributes.
@@ -181,16 +220,31 @@ func (h *Handler) createBook(
 		)
 	}
 
-	// Save book into DynamoDB.
+	// Save the book only if its ID does not already exist.
 	_, err = h.dynamoDB.PutItem(
 		ctx,
 		&dynamodb.PutItemInput{
 			TableName: &h.tableName,
 			Item:      item,
+
+			ConditionExpression: aws.String(
+				"attribute_not_exists(id)",
+			),
 		},
 	)
 
 	if err != nil {
+		var conditionalErr *types.ConditionalCheckFailedException
+
+		if errors.As(err, &conditionalErr) {
+			return jsonResponse(
+				409,
+				map[string]string{
+					"message": "Book with this ID already exists",
+				},
+			)
+		}
+
 		log.Printf(
 			"DynamoDB PutItem failed. Table=%s Error=%v",
 			h.tableName,
@@ -208,8 +262,178 @@ func (h *Handler) createBook(
 	return jsonResponse(201, book)
 }
 
-// jsonResponse creates a standard JSON response
-// for API Gateway.
+// updateBook updates an existing book in DynamoDB.
+func (h *Handler) updateBook(
+	ctx context.Context,
+	request events.APIGatewayV2HTTPRequest,
+) (events.APIGatewayV2HTTPResponse, error) {
+
+	var book utils.Book
+
+	// Convert incoming JSON into our Book struct.
+	err := json.Unmarshal([]byte(request.Body), &book)
+
+	if err != nil {
+		return jsonResponse(
+			400,
+			map[string]string{
+				"message": "Invalid request body",
+			},
+		)
+	}
+
+	// Validate required fields.
+	if book.ID == "" ||
+		book.Title == "" ||
+		book.Author == "" {
+
+		return jsonResponse(
+			400,
+			map[string]string{
+				"message": "id, title and author are required",
+			},
+		)
+	}
+
+	// Update title and author only.
+	// Keep the original ID and createdAt timestamp.
+	_, err = h.dynamoDB.UpdateItem(
+		ctx,
+		&dynamodb.UpdateItemInput{
+			TableName: &h.tableName,
+
+			Key: map[string]types.AttributeValue{
+				"id": &types.AttributeValueMemberS{
+					Value: book.ID,
+				},
+			},
+
+			UpdateExpression: aws.String(
+				"SET title = :title, author = :author",
+			),
+
+			ConditionExpression: aws.String(
+				"attribute_exists(id)",
+			),
+
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":title": &types.AttributeValueMemberS{
+					Value: book.Title,
+				},
+				":author": &types.AttributeValueMemberS{
+					Value: book.Author,
+				},
+			},
+		},
+	)
+
+	if err != nil {
+		var conditionalErr *types.ConditionalCheckFailedException
+
+		// Return 404 if the book does not exist.
+		if errors.As(err, &conditionalErr) {
+			return jsonResponse(
+				404,
+				map[string]string{
+					"message": "Book not found",
+				},
+			)
+		}
+
+		log.Printf(
+			"DynamoDB UpdateItem failed. Table=%s Error=%v",
+			h.tableName,
+			err,
+		)
+
+		return jsonResponse(
+			500,
+			map[string]string{
+				"message": "Failed to update book",
+			},
+		)
+	}
+
+	return jsonResponse(
+		200,
+		map[string]string{
+			"message": "Book updated successfully",
+		},
+	)
+}
+
+// deleteBook deletes an existing book from DynamoDB.
+func (h *Handler) deleteBook(
+	ctx context.Context,
+	request events.APIGatewayV2HTTPRequest,
+) (events.APIGatewayV2HTTPResponse, error) {
+
+	// API Gateway extracts {id} from DELETE /books/{id}.
+	id := request.PathParameters["id"]
+
+	if id == "" {
+		return jsonResponse(
+			400,
+			map[string]string{
+				"message": "book id is required",
+			},
+		)
+	}
+
+	// Delete the book using its UUID string.
+	_, err := h.dynamoDB.DeleteItem(
+		ctx,
+		&dynamodb.DeleteItemInput{
+			TableName: &h.tableName,
+
+			Key: map[string]types.AttributeValue{
+				"id": &types.AttributeValueMemberS{
+					Value: id,
+				},
+			},
+
+			ConditionExpression: aws.String(
+				"attribute_exists(id)",
+			),
+		},
+	)
+
+	if err != nil {
+		var conditionalErr *types.ConditionalCheckFailedException
+
+		// Return 404 if the book does not exist.
+		if errors.As(err, &conditionalErr) {
+			return jsonResponse(
+				404,
+				map[string]string{
+					"message": "Book not found",
+				},
+			)
+		}
+
+		log.Printf(
+			"DynamoDB DeleteItem failed. Table=%s Error=%v",
+			h.tableName,
+			err,
+		)
+
+		return jsonResponse(
+			500,
+			map[string]string{
+				"message": "Failed to delete book",
+			},
+		)
+	}
+
+	return jsonResponse(
+		200,
+		map[string]string{
+			"message": "Book deleted successfully",
+		},
+	)
+}
+
+// jsonResponse creates a standard JSON response for API Gateway.
 func jsonResponse(
 	statusCode int,
 	value any,
@@ -234,154 +458,4 @@ func jsonResponse(
 		},
 		Body: string(body),
 	}, nil
-}
-
-func (h *Handler) updateBook(
-	ctx context.Context,
-	request events.APIGatewayV2HTTPRequest,
-) (events.APIGatewayV2HTTPResponse, error) {
-
-	var book utils.Book
-
-	// Convert incoming JSON into our Book struct.
-	err := json.Unmarshal([]byte(request.Body), &book)
-
-	if err != nil {
-		return jsonResponse(
-			400,
-			map[string]string{
-				"message": "Invalid request body",
-			},
-		)
-	}
-
-	// Validate required fields.
-	if book.ID == 0 ||
-		book.Title == "" ||
-		book.Author == "" {
-
-		return jsonResponse(
-			400,
-			map[string]string{
-				"message": "id, title and author are required",
-			},
-		)
-	}
-
-	// Update the title and author of the book
-	// identified by the DynamoDB partition key "id".
-	_, err = h.dynamoDB.UpdateItem(
-		ctx,
-		&dynamodb.UpdateItemInput{
-			TableName: &h.tableName,
-
-			Key: map[string]types.AttributeValue{
-				"id": &types.AttributeValueMemberN{
-					Value: strconv.Itoa(book.ID),
-				},
-			},
-
-			UpdateExpression: aws.String(
-				"SET title = :title, author = :author",
-			),
-
-			ExpressionAttributeValues: map[string]types.AttributeValue{
-				":title": &types.AttributeValueMemberS{
-					Value: book.Title,
-				},
-				":author": &types.AttributeValueMemberS{
-					Value: book.Author,
-				},
-			},
-		},
-	)
-
-	if err != nil {
-		log.Printf(
-			"DynamoDB UpdateItem failed. Table=%s Error=%v",
-			h.tableName,
-			err,
-		)
-
-		return jsonResponse(
-			500,
-			map[string]string{
-				"message": "Failed to update book",
-			},
-		)
-	}
-
-	return jsonResponse(200, book)
-}
-
-func (h *Handler) deleteBook(
-	ctx context.Context,
-	request events.APIGatewayV2HTTPRequest,
-) (events.APIGatewayV2HTTPResponse, error) {
-
-	// API Gateway extracts {id} from:
-	//
-	// DELETE /books/{id}
-	idString := request.PathParameters["id"]
-
-	if idString == "" {
-		return jsonResponse(
-			400,
-			map[string]string{
-				"message": "book id is required",
-			},
-		)
-	}
-
-	// Path parameters arrive as strings.
-	//
-	// Our DynamoDB ID is a number, so convert:
-	//
-	// "1" -> 1
-	id, err := strconv.Atoi(idString)
-
-	if err != nil {
-		return jsonResponse(
-			400,
-			map[string]string{
-				"message": "book id must be a number",
-			},
-		)
-	}
-
-	// Delete the item using its partition key.
-	_, err = h.dynamoDB.DeleteItem(
-		ctx,
-		&dynamodb.DeleteItemInput{
-			TableName: &h.tableName,
-
-			Key: map[string]types.AttributeValue{
-				"id": &types.AttributeValueMemberN{
-					Value: strconv.Itoa(id),
-				},
-			},
-		},
-	)
-
-	if err != nil {
-		log.Printf(
-			"DynamoDB DeleteItem failed. Table=%s Error=%v",
-			h.tableName,
-			err,
-		)
-
-		return jsonResponse(
-			500,
-			map[string]string{
-				"message": "Failed to delete book",
-			},
-		)
-	}
-
-	return jsonResponse(
-		200,
-		map[string]string{
-			"message": "Book deleted successfully",
-		},
-	)
 }

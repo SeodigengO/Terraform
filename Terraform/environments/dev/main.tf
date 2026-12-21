@@ -9,12 +9,11 @@ module "iam" {
 module "dynamodb" {
   source = "../../modules/dynamodb"
 
-  table_name    = "books-dev"
+  table_name    = "books-dev-v2"
   partition_key = "id"
   billing_mode  = "PAY_PER_REQUEST"
   environment   = "dev"
 }
-
 module "lambda" {
   source = "../../modules/lambda"
 

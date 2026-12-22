@@ -1,4 +1,4 @@
-# Creates the public HTTP API.
+
 resource "aws_apigatewayv2_api" "this" {
   name          = var.api_name
   description   = "HTTP API for the Books Lambda service"

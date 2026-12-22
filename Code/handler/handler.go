@@ -18,7 +18,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Client defines the DynamoDB operations our application needs.
+
 type Client interface {
 	Scan(
 		ctx context.Context,
@@ -45,13 +45,13 @@ type Client interface {
 	) (*dynamodb.DeleteItemOutput, error)
 }
 
-// Handler contains the dependencies needed by our API.
+
 type Handler struct {
 	dynamoDB  Client
 	tableName string
 }
 
-// New creates a new Handler.
+
 func New(dynamoDB Client) *Handler {
 	return &Handler{
 		dynamoDB:  dynamoDB,
@@ -59,7 +59,6 @@ func New(dynamoDB Client) *Handler {
 	}
 }
 
-// Handle receives requests from API Gateway.
 func (h *Handler) Handle(
 	ctx context.Context,
 	request events.APIGatewayV2HTTPRequest,
@@ -90,7 +89,7 @@ func (h *Handler) Handle(
 	}
 }
 
-// getBooks retrieves all books from DynamoDB.
+
 func (h *Handler) getBooks(
 	ctx context.Context,
 ) (events.APIGatewayV2HTTPResponse, error) {
@@ -98,8 +97,7 @@ func (h *Handler) getBooks(
 	var books []utils.Book
 	var lastKey map[string]types.AttributeValue
 
-	// Scan all pages so books aren't omitted after DynamoDB's
-	// 1 MB response limit.
+	
 	for {
 		result, err := h.dynamoDB.Scan(
 			ctx,
@@ -145,8 +143,7 @@ func (h *Handler) getBooks(
 		}
 	}
 
-	// Sort books by creation time, oldest first.
-	// If timestamps are identical, sort by ID for consistency.
+
 	sort.Slice(books, func(i, j int) bool {
 		if books[i].CreatedAt == books[j].CreatedAt {
 			return books[i].ID < books[j].ID
@@ -155,7 +152,6 @@ func (h *Handler) getBooks(
 		return books[i].CreatedAt < books[j].CreatedAt
 	})
 
-	// Return [] instead of null when DynamoDB is empty.
 	if books == nil {
 		books = []utils.Book{}
 	}
@@ -163,14 +159,12 @@ func (h *Handler) getBooks(
 	return jsonResponse(200, books)
 }
 
-// createBook receives JSON from POST /books
-// and stores the book in DynamoDB.
+
 func (h *Handler) createBook(
 	ctx context.Context,
 	request events.APIGatewayV2HTTPRequest,
 ) (events.APIGatewayV2HTTPResponse, error) {
 
-	// Clients only provide title and author.
 	var input struct {
 		Title  string `json:"title"`
 		Author string `json:"author"`
@@ -190,7 +184,7 @@ func (h *Handler) createBook(
 		)
 	}
 
-	// Validate required fields.
+
 	if input.Title == "" || input.Author == "" {
 		return jsonResponse(
 			400,
@@ -200,7 +194,7 @@ func (h *Handler) createBook(
 		)
 	}
 
-	// Generate a UUID and creation timestamp automatically.
+
 	book := utils.Book{
 		ID:        uuid.NewString(),
 		Title:     input.Title,
@@ -208,7 +202,6 @@ func (h *Handler) createBook(
 		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 
-	// Convert Book into DynamoDB attributes.
 	item, err := attributevalue.MarshalMap(book)
 
 	if err != nil {
@@ -220,7 +213,6 @@ func (h *Handler) createBook(
 		)
 	}
 
-	// Save the book only if its ID does not already exist.
 	_, err = h.dynamoDB.PutItem(
 		ctx,
 		&dynamodb.PutItemInput{
@@ -262,7 +254,7 @@ func (h *Handler) createBook(
 	return jsonResponse(201, book)
 }
 
-// updateBook updates an existing book in DynamoDB.
+
 func (h *Handler) updateBook(
 	ctx context.Context,
 	request events.APIGatewayV2HTTPRequest,
@@ -270,7 +262,7 @@ func (h *Handler) updateBook(
 
 	var book utils.Book
 
-	// Convert incoming JSON into our Book struct.
+	
 	err := json.Unmarshal([]byte(request.Body), &book)
 
 	if err != nil {
@@ -282,7 +274,6 @@ func (h *Handler) updateBook(
 		)
 	}
 
-	// Validate required fields.
 	if book.ID == "" ||
 		book.Title == "" ||
 		book.Author == "" {
@@ -295,8 +286,7 @@ func (h *Handler) updateBook(
 		)
 	}
 
-	// Update title and author only.
-	// Keep the original ID and createdAt timestamp.
+
 	_, err = h.dynamoDB.UpdateItem(
 		ctx,
 		&dynamodb.UpdateItemInput{
@@ -330,7 +320,6 @@ func (h *Handler) updateBook(
 	if err != nil {
 		var conditionalErr *types.ConditionalCheckFailedException
 
-		// Return 404 if the book does not exist.
 		if errors.As(err, &conditionalErr) {
 			return jsonResponse(
 				404,
@@ -362,13 +351,12 @@ func (h *Handler) updateBook(
 	)
 }
 
-// deleteBook deletes an existing book from DynamoDB.
 func (h *Handler) deleteBook(
 	ctx context.Context,
 	request events.APIGatewayV2HTTPRequest,
 ) (events.APIGatewayV2HTTPResponse, error) {
 
-	// API Gateway extracts {id} from DELETE /books/{id}.
+	
 	id := request.PathParameters["id"]
 
 	if id == "" {
@@ -380,7 +368,7 @@ func (h *Handler) deleteBook(
 		)
 	}
 
-	// Delete the book using its UUID string.
+
 	_, err := h.dynamoDB.DeleteItem(
 		ctx,
 		&dynamodb.DeleteItemInput{
@@ -401,7 +389,7 @@ func (h *Handler) deleteBook(
 	if err != nil {
 		var conditionalErr *types.ConditionalCheckFailedException
 
-		// Return 404 if the book does not exist.
+		
 		if errors.As(err, &conditionalErr) {
 			return jsonResponse(
 				404,
@@ -433,7 +421,6 @@ func (h *Handler) deleteBook(
 	)
 }
 
-// jsonResponse creates a standard JSON response for API Gateway.
 func jsonResponse(
 	statusCode int,
 	value any,
